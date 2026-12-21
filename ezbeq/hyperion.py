@@ -1,10 +1,13 @@
 """
 AudioControl Hyperion APR-16 support.
 
-Each Hyperion speaker has 16 parametric EQ bands: band 1 is a low shelf, band 16 a high shelf and bands 2 to 15 are
-peaking filters. BEQ entries often stack several low shelves at different frequencies, which that layout cannot hold, so the
-entry's response is fitted onto the bands ezbeq is allowed to use (see ezbeq.peqfit) and written to every configured
-speaker through the Hyperion's REST API.
+Each Hyperion speaker has 16 parametric EQ bands, written to every configured speaker through the Hyperion's REST API.
+
+Firmware that reports ``typesSupported`` lets any band be a peak, low shelf or high shelf, so an entry's filters are written
+as the author made them. Older firmware fixes the layout (band 1 a low shelf, band 16 a high shelf, bands 2 to 15 peaking
+filters), which cannot hold the stacked low shelves BEQ entries often use, so there the entry's response is fitted onto the
+bands ezbeq may use (see ezbeq.peqfit). The fit is also the fallback when an entry has more filters than there are bands or
+would exceed maxBoost.
 """
 import logging
 import threading
@@ -31,6 +34,13 @@ LOW_SHELF_BAND = 1
 HIGH_SHELF_BAND = 16
 ALL_BANDS = range(1, 17)
 DEFAULT_PEAK_BANDS = [b for b in ALL_BANDS if b not in (LOW_SHELF_BAND, HIGH_SHELF_BAND)]
+
+# the Hyperion's names for each filter type
+TYPE_CODES = {peqfit.LOW_SHELF: 'LS', peqfit.PEAKING: 'PK', peqfit.HIGH_SHELF: 'HS'}
+
+# the lowest frequency a filter written as authored may have, and where its response is checked against maxBoost from
+MIN_EXACT_FREQ = 1.0
+BOOST_CHECK_FROM = 5.0
 
 # the values a band is reset to; any frequency would do as the gain is 0 dB
 FLAT_SHELF = peqfit.Filter(peqfit.LOW_SHELF, 20.0, 0.0, 0.707)
@@ -75,6 +85,7 @@ class Hyperion(PersistentDevice[HyperionState]):
             fs=int(cfg.get('sampleRate', peqfit.DEFAULT_FS)),
         )
         self.__max_fit_error = float(cfg.get('maxFitError', 1.5))
+        self.__always_fit = bool(cfg.get('alwaysFit', False))
         self.__speakers = cfg.get('speakers') or []
         if not self.__speakers:
             raise ValueError('Hyperion requires at least one entry in speakers')
@@ -128,7 +139,47 @@ class Hyperion(PersistentDevice[HyperionState]):
     def load_filter(self, slot: str, entry: CatalogueEntry, mv_adjust: float = 0.0) -> None:
         self.__check_slot(slot)
         try:
-            result = peqfit.fit(entry.filters, self.__layout)
+            filters = peqfit.expand_filters(entry.filters)
+        except peqfit.UnsupportedEntryError as e:
+            raise InvalidRequestError(f'Unable to load {entry.formatted_title}: {e}') from e
+        self._hydrate_cache_broadcast(lambda: self.__load(entry, filters))
+
+    def clear_filter(self, slot: str) -> None:
+        self.__check_slot(slot)
+
+        def __do_it():
+            speaker_ids, typed = self.__connect()
+            self.__write(speaker_ids, self.__bands.flat(), typed, None, None)
+            self._current_state.slot.active = True
+
+        self._hydrate_cache_broadcast(__do_it)
+
+    def __load(self, entry: CatalogueEntry, filters: list[peqfit.Filter]) -> None:
+        speaker_ids, typed = self.__connect()
+        writes = self.__plan(entry, filters, typed)
+        self.__write(speaker_ids, writes, typed, entry.formatted_title, entry.author)
+
+    def __connect(self) -> tuple[list[str], bool]:
+        """
+        Finds the speakers to write to and whether the Hyperion lets each band choose its filter type.
+        """
+        try:
+            speaker_ids = self.__api.resolve_speakers(self.__speakers)
+            typed = self.__api.types_supported(speaker_ids[0])
+        except Exception:
+            self.__mark_failed()
+            raise
+        return speaker_ids, typed
+
+    def __plan(self, entry: CatalogueEntry, filters: list[peqfit.Filter], typed: bool) -> dict[int, peqfit.Filter]:
+        """
+        Decides what each band is set to: the entry's own filters where the Hyperion can hold them, a fit otherwise.
+        """
+        if typed and not self.__always_fit and self.__bands.can_hold(filters, self.__layout):
+            logger.info(f'Loading {entry.formatted_title}: {len(filters)} filters as authored')
+            return self.__bands.assign_exact(filters)
+        try:
+            result = peqfit.fit([f.as_dict() for f in filters], self.__layout)
         except peqfit.UnsupportedEntryError as e:
             raise InvalidRequestError(f'Unable to load {entry.formatted_title}: {e}') from e
         if result.max_error_db > self.__max_fit_error:
@@ -138,36 +189,28 @@ class Hyperion(PersistentDevice[HyperionState]):
             )
         logger.info(f'Loading {entry.formatted_title}: {"exact" if result.exact else "fitted"}, '
                     f'{len(result.filters)} bands, max error {result.max_error_db:.2f} dB')
-        writes = self.__bands.assign(result)
-        self._hydrate_cache_broadcast(lambda: self.__write(writes, entry.formatted_title, entry.author))
+        return self.__bands.assign(result)
 
-    def clear_filter(self, slot: str) -> None:
-        self.__check_slot(slot)
-        writes = self.__bands.assign(None)
-
-        def __do_it():
-            self.__write(writes, None, None)
-            self._current_state.slot.active = True
-
-        self._hydrate_cache_broadcast(__do_it)
-
-    def __write(self, writes: dict[int, peqfit.Filter], title: str | None, author: str | None) -> None:
+    def __write(self, speaker_ids: list[str], writes: dict[int, peqfit.Filter], typed: bool, title: str | None,
+                author: str | None) -> None:
         try:
-            speaker_ids = self.__api.resolve_speakers(self.__speakers)
             # cuts before boosts, so a partly applied change never adds more boost than the finished one
             ordered = sorted(writes.items(), key=lambda kv: kv[1].gain > 0)
             for band, f in ordered:
                 for speaker_id in speaker_ids:
-                    self.__api.set_band(speaker_id, band, f)
+                    self.__api.set_band(speaker_id, band, f, typed)
         except Exception:
-            self._current_state.slot.last = 'ERROR'
-            self._current_state.slot.last_author = None
+            self.__mark_failed()
             raise
         if title:
             self._current_state.slot.last = title
             self._current_state.slot.last_author = author
         else:
             self._current_state.slot.clear()
+
+    def __mark_failed(self) -> None:
+        self._current_state.slot.last = 'ERROR'
+        self._current_state.slot.last_author = None
 
     def __on_state_change(self, reason: str) -> None:
         if self.state().slot.last == 'Empty':
@@ -229,6 +272,41 @@ class BandConfig:
             raise ValueError('Hyperion peakBands contains duplicates')
         if self.shelf is None and not self.peaks:
             raise ValueError('Hyperion needs at least one band to load filters into')
+
+    @property
+    def usable(self) -> list[int]:
+        return ([self.shelf] if self.shelf is not None else []) + self.peaks
+
+    def flat(self) -> dict[int, peqfit.Filter]:
+        """
+        Every configured band set flat, back to the type it has on older firmware.
+        """
+        return self.assign(None)
+
+    def can_hold(self, filters: list[peqfit.Filter], layout: peqfit.Layout) -> bool:
+        """
+        Whether the filters can be written as they are, one per band, on firmware that lets each band choose its type.
+        """
+        if not filters or len(filters) > len(self.usable):
+            return False
+        if any(not (MIN_EXACT_FREQ <= f.freq <= peqfit.MAX_FREQ
+                    and peqfit.MIN_GAIN <= f.gain <= peqfit.MAX_GAIN
+                    and peqfit.MIN_Q <= f.q <= peqfit.MAX_Q) for f in filters):
+            return False
+        if layout.max_boost is not None:
+            grid = peqfit.Grid(BOOST_CHECK_FROM, peqfit.DEFAULT_MAX_FREQ, layout.fs)
+            if max(grid.response(filters)) > layout.max_boost:
+                return False
+        return True
+
+    def assign_exact(self, filters: list[peqfit.Filter]) -> dict[int, peqfit.Filter]:
+        """
+        Puts one filter on each band, in order, and sets the remaining bands flat.
+        """
+        writes = self.flat()
+        for band, f in zip(self.usable, filters):
+            writes[band] = f
+        return writes
 
     def assign(self, result: peqfit.FitResult | None) -> dict[int, peqfit.Filter]:
         """
@@ -330,7 +408,13 @@ class HyperionApi:
             raise HyperionError('Hyperion did not report its active input')
         return str(value)
 
-    def set_band(self, speaker_id: str, band: int, f: peqfit.Filter) -> None:
+    def types_supported(self, speaker_id: str) -> bool:
+        """
+        Whether the firmware lets each band be a peak, low shelf or high shelf.
+        """
+        return self.__get(f'/api/atlas/speaker/{speaker_id}/eq').get('typesSupported') is True
+
+    def set_band(self, speaker_id: str, band: int, f: peqfit.Filter, typed: bool = False) -> None:
         payload = {
             'speakerId': speaker_id,
             'eqId': band,
@@ -339,9 +423,13 @@ class HyperionApi:
             'q': f.q,
             'enabled': True,
         }
+        if typed:
+            payload['type'] = TYPE_CODES[f.filter_type]
         body = self.__post('/v1/speaker/eq', payload)
         if body.get('eqId') not in (None, band):
             raise HyperionError(f'Hyperion updated band {body.get("eqId")} instead of {band}')
+        if typed and body.get('type') not in (None, payload['type']):
+            raise HyperionError(f'Hyperion set band {band} to {body.get("type")} instead of {payload["type"]}')
 
     def __get(self, path: str) -> dict:
         rsp = self.__session.get(self.__base_url + path, timeout=self.__timeout)

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 
 import pytest
@@ -30,6 +31,24 @@ SPEAKERS = [
     {'id': 15, 'speaker': 'Sub 2', 'type': 'SW', 'customName': 'Front Sub'},
     {'id': 16, 'speaker': 'Sub 3', 'type': 'SW', 'customName': ''},
 ]
+
+
+@pytest.fixture(autouse=True)
+def firmware(httpserver) -> dict:
+    """
+    Acts as the Hyperion's band listing, which tells ezbeq whether the firmware lets bands choose their filter type.
+    Older firmware is the default; set typesSupported to True in a test to act as newer firmware.
+    """
+    current = {'typesSupported': False}
+
+    def handler(_request):
+        body = {'eq': []}
+        if current['typesSupported']:
+            body['typesSupported'] = True
+        return Response(json.dumps(body), content_type='application/json')
+
+    httpserver.expect_request(re.compile(r'^/api/atlas/speaker/\w+/eq$'), method='GET').respond_with_handler(handler)
+    return current
 
 
 def test_devices(hyperion_client):
@@ -162,6 +181,105 @@ def test_wrong_band_in_response_marks_the_slot_as_failed(hyperion_client, httpse
 
     assert r.status_code == 500
     assert r.json['slots'][0]['last'] == 'ERROR'
+
+
+def test_older_firmware_is_sent_no_filter_type(hyperion_client, httpserver):
+    writes = expect_band_writes(httpserver)
+
+    load(hyperion_client)
+
+    assert writes
+    assert all('type' not in w for w in writes)
+
+
+# Alien Resurrection in the test catalogue stacks five identical low shelves (33 Hz, +5 dB, Q 0.9)
+STACKED_SHELF = peqfit.Filter(peqfit.LOW_SHELF, 33.0, 5.0, 0.9)
+
+
+def test_typed_firmware_gets_the_filters_as_authored(hyperion_client, httpserver, firmware):
+    firmware['typesSupported'] = True
+    writes = expect_band_writes(httpserver)
+
+    r = load(hyperion_client)
+
+    assert r.status_code == 200
+    for speaker in ('4', '15'):
+        bands = {w['eqId']: w for w in writes if w['speakerId'] == speaker}
+        assert sorted(bands) == list(range(1, 16)), 'every configured band is written; band 16 is left alone'
+        for band in range(1, 6):
+            assert bands[band]['type'] == 'LS'
+            assert (bands[band]['frequency'], bands[band]['gain'], bands[band]['q']) == (33.0, 5.0, 0.9)
+        for band in range(6, 16):
+            assert bands[band]['type'] == 'PK' and bands[band]['gain'] == 0.0
+
+
+def test_typed_firmware_falls_back_to_a_fit_above_max_boost(httpserver, tmp_path, firmware):
+    firmware['typesSupported'] = True
+    writes = expect_band_writes(httpserver)
+    client = make_client(httpserver, tmp_path, maxBoost=15)
+
+    r = load(client)
+
+    assert r.status_code == 200
+    sub = [w for w in writes if w['speakerId'] == '4']
+    assert [w['type'] for w in sub if w['eqId'] == 1] == ['LS']
+    assert {w['type'] for w in sub if w['eqId'] != 1} == {'PK'}
+    response = peqfit.Grid(5.0, 300.0, peqfit.DEFAULT_FS).response([typed_filter(w) for w in sub])
+    assert max(response) <= 15.0 + 0.5, "the fit may overshoot maxBoost by its own error, never by more"
+
+
+def test_always_fit_ignores_typed_firmware(httpserver, tmp_path, firmware):
+    firmware['typesSupported'] = True
+    writes = expect_band_writes(httpserver)
+    client = make_client(httpserver, tmp_path, alwaysFit=True)
+
+    load(client)
+
+    assert [w['type'] for w in writes if w['speakerId'] == '4' and w['type'] == 'LS'] == ['LS']
+
+
+def test_typed_clear_restores_the_default_layout(hyperion_client, httpserver, firmware):
+    firmware['typesSupported'] = True
+    writes = expect_band_writes(httpserver)
+    load(hyperion_client)
+    writes.clear()
+
+    r = hyperion_client.delete(f"/api/1/devices/master/filter/{SLOT_ID}")
+
+    assert r.status_code == 200
+    sub = {w['eqId']: w for w in writes if w['speakerId'] == '4'}
+    assert sorted(sub) == list(range(1, 16))
+    assert sub[1]['type'] == 'LS'
+    assert {sub[b]['type'] for b in range(2, 16)} == {'PK'}
+    assert all(w['gain'] == 0.0 for w in writes)
+
+
+def test_wrong_type_in_response_marks_the_slot_as_failed(hyperion_client, httpserver, firmware):
+    firmware['typesSupported'] = True
+
+    def handler(request):
+        body = request.get_json()
+        return Response(json.dumps({'eqId': body['eqId'], 'type': 'HS'}), content_type='application/json')
+
+    httpserver.expect_request("/v1/speaker/eq", method="POST").respond_with_handler(handler)
+
+    r = load(hyperion_client)
+
+    assert r.status_code == 500
+    assert r.json['slots'][0]['last'] == 'ERROR'
+
+
+@pytest.mark.parametrize('filters,expected', [
+    ([STACKED_SHELF] * 15, True),
+    ([STACKED_SHELF] * 16, False),
+    ([peqfit.Filter(peqfit.HIGH_SHELF, 60.0, -3.0, 0.7)], True),
+    ([peqfit.Filter(peqfit.PEAKING, 0.5, 3.0, 1.0)], False),
+    ([], False),
+])
+def test_which_entries_are_written_as_authored(filters, expected):
+    layout = peqfit.Layout(has_low_shelf=True, peaking_bands=14)
+
+    assert BandConfig({}).can_hold(filters, layout) is expected
 
 
 def test_poor_fit_is_refused_without_touching_the_device(httpserver, tmp_path):
@@ -404,7 +522,7 @@ def expect_band_writes(httpserver) -> list[dict]:
     def handler(request):
         body = request.get_json()
         writes.append(body)
-        echo = {k: body[k] for k in ('speakerId', 'eqId', 'frequency', 'gain', 'q')}
+        echo = {k: body[k] for k in ('speakerId', 'eqId', 'frequency', 'gain', 'q', 'type') if k in body}
         return Response(json.dumps(echo), status=200, content_type='application/json')
 
     httpserver.expect_request("/v1/speaker/eq", method="POST").respond_with_handler(handler)
@@ -413,6 +531,11 @@ def expect_band_writes(httpserver) -> list[dict]:
 
 def as_filter(write: dict) -> peqfit.Filter:
     kind = peqfit.LOW_SHELF if write['eqId'] == 1 else peqfit.PEAKING
+    return peqfit.Filter(kind, write['frequency'], write['gain'], write['q'])
+
+
+def typed_filter(write: dict) -> peqfit.Filter:
+    kind = {'LS': peqfit.LOW_SHELF, 'PK': peqfit.PEAKING, 'HS': peqfit.HIGH_SHELF}[write['type']]
     return peqfit.Filter(kind, write['frequency'], write['gain'], write['q'])
 
 

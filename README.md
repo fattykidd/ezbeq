@@ -713,14 +713,17 @@ AudioControl Hyperion APR-16 processors are supported via the processor's REST A
   explicitly.
 * speakers: the speakers to load BEQ into, by name (as shown in the Hyperion's speaker setup, or its custom name) or by
   speaker id. The ids are listed by `http://<ip>:8080/v1/speakerstate`.
-* minFrequency: optional, defaults to 5. The lowest frequency, in Hz, that the BEQ response is reproduced down to and
-  that any filter is placed at. Set it to suit your subwoofers, e.g. around the tuning frequency of ported subwoofers
-  or above a subsonic filter in the amplifier, so that no bands are spent on boost the system cannot play.
-* maxBoost: optional. If set, the response is never allowed to exceed this many dB; any boost an entry asks for beyond
-  it is held at this level.
+* minFrequency: optional, defaults to 5. The lowest frequency, in Hz, that a fitted response is reproduced down to and
+  that any fitted filter is placed at. Set it to suit your subwoofers, e.g. around the tuning frequency of ported
+  subwoofers or above a subsonic filter in the amplifier, so that no bands are spent on boost the system cannot play.
+  Filters written as authored (see below) are not changed by it.
+* maxBoost: optional. If set, the response is never allowed to exceed this many dB. An entry that would exceed it is
+  fitted with its boost held at this level instead of being written as authored.
 * shelfBand: optional, defaults to 1. The Hyperion's low shelf band; set to `null` to leave it untouched.
 * peakBands: optional, defaults to every peaking band (2-15). Restrict this list to keep some bands for your own use;
   ezbeq only ever changes the bands listed here and never changes band 16, the high shelf.
+* alwaysFit: optional, defaults to false. If set to true, entries are always fitted, even on firmware that lets each band
+  choose its filter type.
 * maxFitError: optional, defaults to 1.5. An entry is refused, leaving the processor untouched, if it cannot be
   reproduced within this many dB.
 * timeout: optional, defaults to 10. Request timeout in seconds.
@@ -728,10 +731,18 @@ AudioControl Hyperion APR-16 processors are supported via the processor's REST A
   or active input changes, so a film's BEQ never carries over to the next thing played.
 * autoclearInterval: optional, defaults to 5. How often, in seconds, the Hyperion is checked for those changes.
 
-Each Hyperion speaker has a single low shelf and up to 14 peaking bands, while many BEQ entries stack several low
-shelves at different frequencies. ezbeq therefore does not copy an entry filter by filter: it fits the entry's combined
-response onto the available bands, typically to within a few tenths of a dB, and writes the result to every listed
-speaker. Entries which already fit the layout are written as they are. Clearing the slot sets every listed band flat.
+How an entry is loaded depends on the Hyperion's firmware, which ezbeq checks on every load:
+
+* **Firmware that lets each band be a peak, low shelf or high shelf** (it reports `typesSupported` when the bands are
+  read): the entry's filters are written as the author made them, one per band, each with its own type. An entry is
+  fitted instead (see below) if it has more filters than there are listed bands, or if it would exceed `maxBoost`.
+* **Older firmware**, where band 1 is always a low shelf and band 16 a high shelf: many BEQ entries stack several low
+  shelves at different frequencies, which that layout cannot hold. ezbeq therefore fits the entry's combined response
+  onto the available bands, typically to within a few tenths of a dB. Entries which already fit the layout are written
+  as they are.
+
+The result is written to every listed speaker. Clearing the slot sets every listed band flat, with band 1 a low shelf
+and the rest peaking filters, the Hyperion's default layout.
 
 #### JRiver Media Center
 
